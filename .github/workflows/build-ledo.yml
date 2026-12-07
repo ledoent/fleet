@@ -45,19 +45,45 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      # The fork carries only old fleet-v* tags (sync-upstream mirrors branches,
+      # not tags, and upstream tags its releases on rc branches, never on main),
+      # so `git describe` used to land on fleet-v4.51.0 for code that is really
+      # ~4.92. The top CHANGELOG heading is the last upstream release merged
+      # into the PG base, which is the honest version of what we build.
       - name: Derive Fleet version and image tag
         id: version
+        env:
+          ZOT_REGISTRY: ${{ secrets.ZOT_REGISTRY }}
         run: |
+          set -euo pipefail
           if [[ "$GITHUB_REF" == refs/tags/fleet-v* ]]; then
-            BASE_TAG="${GITHUB_REF#refs/tags/}"
+            FLEET_VERSION="${GITHUB_REF#refs/tags/fleet-v}"
           else
-            BASE_TAG=$(git describe --tags --match 'fleet-v*' --abbrev=0 2>/dev/null || echo "fleet-vdev")
+            FLEET_VERSION=$(sed -nE 's/^## Fleet ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CHANGELOG.md | head -1)
+            FLEET_VERSION="${FLEET_VERSION:-0.0.0}"
           fi
-          FLEET_VERSION="${BASE_TAG#fleet-}"
           IMAGE_TAG="${FLEET_VERSION}-ledo"
-          echo "fleet_version=${FLEET_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Fleet version: ${FLEET_VERSION}, image tag: ${IMAGE_TAG}"
+          # Only the deployable branch (and release tags) may move :latest and
+          # the version tag; any other ref (e.g. a patch-* preview dispatched by
+          # hand) gets a unique, non-moving tag.
+          if [[ "$GITHUB_REF" == refs/heads/aggregated || "$GITHUB_REF" == refs/tags/fleet-v* ]]; then
+            PUBLISH="${IMAGE_TAG} latest"
+          else
+            SLUG=$(echo "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40 | sed 's/-*$//')
+            PUBLISH="${IMAGE_TAG}-${SLUG}-${GITHUB_SHA::8}"
+          fi
+          {
+            echo "fleet_version=${FLEET_VERSION}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "build_date=$(date -u +%Y-%m-%d)"
+            echo "tags<<EOF"
+            for t in $PUBLISH; do
+              echo "${REGISTRY}/${IMAGE_NAME}:${t}"
+              echo "${ZOT_REGISTRY}/ledoent/fleet:${t}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Fleet version: ${FLEET_VERSION}; publishing: ${PUBLISH}"
 
       # Gate the publish on PG-compat checks passing on this exact SHA. The
       # gate runs concurrently with the required workflows on a fresh push,
@@ -115,22 +141,28 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.image_tag }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-            ${{ secrets.ZOT_REGISTRY }}/ledoent/fleet:${{ steps.version.outputs.image_tag }}
-            ${{ secrets.ZOT_REGISTRY }}/ledoent/fleet:latest
+          tags: ${{ steps.version.outputs.tags }}
           build-args: |
             FLEET_VERSION=${{ steps.version.outputs.fleet_version }}
+            FLEET_REVISION=${{ github.sha }}
+            FLEET_BUILD_DATE=${{ steps.version.outputs.build_date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Output image info
+        env:
+          TAGS: ${{ steps.version.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          echo "## Build Complete" >> $GITHUB_STEP_SUMMARY
-          echo "Image: \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.image_tag }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "Zot:   \`${{ secrets.ZOT_REGISTRY }}/ledoent/fleet:${{ steps.version.outputs.image_tag }}\`" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Build Complete"
+            echo "Digest: \`${DIGEST}\`"
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
