@@ -7,7 +7,10 @@ ARG FLEET_BUILD_DATE=unknown
 
 # Stage 1: Build frontend assets
 # Pinned by digest — bump together with the tag when refreshing base images.
-FROM node:24-bookworm@sha256:33cf7f057918860b043c307751ef621d74ac96f875b79b6724dcebf2dfd0db6d AS frontend
+# The frontend bundle is platform-independent, so build it natively: on an
+# amd64 runner this is a no-op, and a cross-build (e.g. arm64 laptop with
+# Rosetta) no longer runs esbuild under emulation, where its Go runtime crashes.
+FROM --platform=$BUILDPLATFORM node:24-bookworm@sha256:33cf7f057918860b043c307751ef621d74ac96f875b79b6724dcebf2dfd0db6d AS frontend
 WORKDIR /build
 COPY package.json yarn.lock ./
 RUN yarn install --frozen-lockfile --network-timeout 600000
