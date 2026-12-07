@@ -1,0 +1,168 @@
+name: Build & Push Ledo Fleet Image
+
+on:
+  push:
+    branches: [aggregated]
+    tags:
+      - 'fleet-v*'
+    paths:
+      - 'cmd/**'
+      - 'ee/**'
+      - 'server/**'
+      - 'frontend/**'
+      - 'orbit/**'
+      - 'pkg/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'package.json'
+      - 'yarn.lock'
+      - 'webpack.config.js'
+      - 'Dockerfile'
+      - '.github/workflows/build-ledo.yml'
+  workflow_dispatch:
+
+# Serialize per ref and drop superseded builds: back-to-back aggregated
+# pushes otherwise race, and an older build finishing last would overwrite
+# :latest / the version tag with stale content.
+concurrency:
+  group: build-ledo-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ledoent/fleet
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The fork carries only old fleet-v* tags (sync-upstream mirrors branches,
+      # not tags, and upstream tags its releases on rc branches, never on main),
+      # so `git describe` used to land on fleet-v4.51.0 for code that is really
+      # ~4.92. The top CHANGELOG heading is the last upstream release merged
+      # into the PG base, which is the honest version of what we build.
+      - name: Derive Fleet version and image tag
+        id: version
+        env:
+          ZOT_REGISTRY: ${{ secrets.ZOT_REGISTRY }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/fleet-v* ]]; then
+            FLEET_VERSION="${GITHUB_REF#refs/tags/fleet-v}"
+          else
+            FLEET_VERSION=$(sed -nE 's/^## Fleet ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CHANGELOG.md | head -1)
+            FLEET_VERSION="${FLEET_VERSION:-0.0.0}"
+          fi
+          IMAGE_TAG="${FLEET_VERSION}-ledo"
+          # Only the deployable branch (and release tags) may move :latest and
+          # the version tag; any other ref (e.g. a patch-* preview dispatched by
+          # hand) gets a unique, non-moving tag.
+          if [[ "$GITHUB_REF" == refs/heads/aggregated || "$GITHUB_REF" == refs/tags/fleet-v* ]]; then
+            PUBLISH="${IMAGE_TAG} latest"
+          else
+            SLUG=$(echo "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40 | sed 's/-*$//')
+            PUBLISH="${IMAGE_TAG}-${SLUG}-${GITHUB_SHA::8}"
+          fi
+          {
+            echo "fleet_version=${FLEET_VERSION}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "build_date=$(date -u +%Y-%m-%d)"
+            echo "tags<<EOF"
+            for t in $PUBLISH; do
+              echo "${REGISTRY}/${IMAGE_NAME}:${t}"
+              echo "${ZOT_REGISTRY}/ledoent/fleet:${t}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "Fleet version: ${FLEET_VERSION}; publishing: ${PUBLISH}"
+
+      # Gate the publish on PG-compat checks passing on this exact SHA. The
+      # gate runs concurrently with the required workflows on a fresh push,
+      # so wait (with timeout) for each one to reach a terminal status before
+      # deciding. Refuse to publish on any non-success conclusion or if the
+      # required run never starts.
+      - name: Verify PG-compat checks passed on this SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          required=("test-go-postgres.yaml" "validate-pg-compat.yml")
+          deadline=$(( $(date +%s) + 30 * 60 ))  # 30 min total budget
+          for wf in "${required[@]}"; do
+            echo "⏳ Waiting for $wf on $BUILD_SHA..."
+            while :; do
+              run_json=$(gh run list \
+                --workflow "$wf" \
+                --limit 50 \
+                --json databaseId,headSha,status,conclusion \
+                --jq "[.[] | select(.headSha == \"$BUILD_SHA\")] | .[0]")
+              status=$(echo "$run_json" | jq -r '.status // "missing"')
+              conclusion=$(echo "$run_json" | jq -r '.conclusion // ""')
+              if [[ "$status" == "completed" ]]; then
+                if [[ "$conclusion" != "success" ]]; then
+                  echo "❌ $wf concluded with $conclusion on $BUILD_SHA. Refusing to publish."
+                  exit 1
+                fi
+                echo "✅ $wf: success on $BUILD_SHA"
+                break
+              fi
+              if (( $(date +%s) > deadline )); then
+                echo "❌ Timeout waiting for $wf on $BUILD_SHA (status=$status). Refusing to publish."
+                exit 1
+              fi
+              sleep 30
+            done
+          done
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Zot registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ZOT_REGISTRY }}
+          username: ${{ secrets.ZOT_REGISTRY_USER }}
+          password: ${{ secrets.ZOT_REGISTRY_PASSWORD }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.version.outputs.tags }}
+          build-args: |
+            FLEET_VERSION=${{ steps.version.outputs.fleet_version }}
+            FLEET_REVISION=${{ github.sha }}
+            FLEET_BUILD_DATE=${{ steps.version.outputs.build_date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Output image info
+        env:
+          TAGS: ${{ steps.version.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "## Build Complete"
+            echo "Digest: \`${DIGEST}\`"
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
