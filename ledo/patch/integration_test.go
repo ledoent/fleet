@@ -144,7 +144,7 @@ func TestIntegrationManualActionsAndResults(t *testing.T) {
 	// apply-policy: queued only where it can run.
 	resp, err := e.svc.QueueAction(e.as(fleet.RoleAdmin), ActionRequest{Action: ActionApplyPolicy, HostIDs: []uint{pilot.ID, off.ID, noRing.ID, 999999}})
 	require.NoError(t, err)
-	require.Len(t, resp.Queued, 1)
+	require.Len(t, resp.Queued, 1, "skipped: %+v", resp.Skipped)
 	assert.Equal(t, pilot.ID, resp.Queued[0].HostID)
 	reasons := map[uint]string{}
 	for _, s := range resp.Skipped {
@@ -281,52 +281,61 @@ func TestIntegrationSchedule(t *testing.T) {
 	require.NoError(t, e.svc.Schedule(e.ctx))
 	assert.Equal(t, 1, count(pilot.ID, ActionApplyPolicy))
 
+	// Fleet runs one activity per host at a time, in queue order, so the agent
+	// answers the policy run (queued first) before it gets the app sweep.
+	cfg := e.svc.config().Config
+	ring, _ := cfg.Ring("pilot")
+	policyOK := fmt.Sprintf(`%s{"action":"apply-policy","ok":true,"policy_hash":%q,"os":{"build":26300,"ubr":9974}}`, ResultPrefix, PolicyHash(DesiredPolicy(cfg, ring)))
+	latest := func(action Action) string {
+		var id string
+		require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &id, `SELECT execution_id FROM ledo_patch_runs WHERE host_id = ? AND action = ? ORDER BY id DESC LIMIT 1`, pilot.ID, string(action)))
+		return id
+	}
+	scriptOf := func(execID string) string {
+		res, err := e.ds.GetHostScriptExecutionResult(e.ctx, execID)
+		require.NoError(t, err)
+		return res.ScriptContents
+	}
+	answerPolicyThenApps := func(apps string) {
+		e.agentResult(pilot.ID, latest(ActionApplyPolicy), 0, policyOK)
+		require.NoError(t, e.svc.Collect(e.ctx))
+		e.agentResult(pilot.ID, latest(ActionWinget), 0, ResultPrefix+`{"action":"winget-upgrade","ok":true,"apps":`+apps+`}`)
+		require.NoError(t, e.svc.Collect(e.ctx))
+	}
+
 	// Chrome was running: skipped, and the first skip is remembered.
-	e.agentResult(pilot.ID, execID, 0, ResultPrefix+`{"action":"winget-upgrade","ok":true,"apps":[{"id":"Google.Chrome","status":"skipped_running","detail":"chrome"},{"id":"7zip.7zip","status":"upgraded","version":"25.01"}],"os":{"build":26300,"ubr":9974}}`)
-	require.NoError(t, e.svc.Collect(e.ctx))
+	answerPolicyThenApps(`[{"id":"Google.Chrome","status":"skipped_running","detail":"chrome"},{"id":"7zip.7zip","status":"upgraded","version":"25.01"}]`)
+	st, _ := e.runStatus(execID)
+	assert.Equal(t, RunDone, st)
 	state, err := e.svc.st.hostState(e.ctx, pilot.ID)
 	require.NoError(t, err)
 	skips := state.skips()
 	require.Contains(t, skips, "google.chrome")
 	assert.NotContains(t, skips, "7zip.7zip")
+	assert.Equal(t, PolicyHash(DesiredPolicy(cfg, ring)), state.PolicyHash)
 
-	// A day later (past force_after_days for Chrome = 3? not yet): no force.
+	// Next day: the daily policy check and app sweep come round again, and
+	// Chrome is not forced yet (force_after_days is 3).
 	e.now = e.now.Add(21 * time.Hour)
 	require.NoError(t, e.svc.Schedule(e.ctx))
+	assert.Equal(t, 2, count(pilot.ID, ActionApplyPolicy))
 	assert.Equal(t, 2, count(pilot.ID, ActionWinget))
-	var script string
-	require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &script, `
-		SELECT sc.contents FROM ledo_patch_runs r
-		JOIN host_script_results hsr ON hsr.execution_id = r.execution_id
-		JOIN script_contents sc ON sc.id = hsr.script_content_id
-		WHERE r.host_id = ? AND r.action = 'winget-upgrade' ORDER BY r.id DESC LIMIT 1`, pilot.ID))
-	assert.Contains(t, script, `"id":"Google.Chrome","signer":"Google LLC","processes":["chrome"],"force":false`)
+	assert.Contains(t, scriptOf(latest(ActionWinget)), `"id":"Google.Chrome","signer":"Google LLC","processes":["chrome"],"force":false`)
 
-	// The policy did not change and was not answered yet: not re-queued while waiting.
-	assert.Equal(t, 1, count(pilot.ID, ActionApplyPolicy))
-
-	// After force_after_days (3) of skipping, the scheduled run forces Chrome.
-	var lastWinget string
-	require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &lastWinget, `SELECT execution_id FROM ledo_patch_runs WHERE host_id = ? AND action = 'winget-upgrade' ORDER BY id DESC LIMIT 1`, pilot.ID))
-	e.agentResult(pilot.ID, lastWinget, 0, ResultPrefix+`{"action":"winget-upgrade","ok":true,"apps":[{"id":"Google.Chrome","status":"skipped_running"}]}`)
-	require.NoError(t, e.svc.Collect(e.ctx))
+	// Still skipped; three days after the first skip the sweep forces Chrome.
+	answerPolicyThenApps(`[{"id":"Google.Chrome","status":"skipped_running"}]`)
 	e.now = e.now.Add(3 * 24 * time.Hour)
 	require.NoError(t, e.svc.Schedule(e.ctx))
-	require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &script, `
-		SELECT sc.contents FROM ledo_patch_runs r
-		JOIN host_script_results hsr ON hsr.execution_id = r.execution_id
-		JOIN script_contents sc ON sc.id = hsr.script_content_id
-		WHERE r.host_id = ? AND r.action = 'winget-upgrade' ORDER BY r.id DESC LIMIT 1`, pilot.ID))
-	assert.Contains(t, script, `"id":"Google.Chrome","signer":"Google LLC","processes":["chrome"],"force":true`)
+	assert.Contains(t, scriptOf(latest(ActionWinget)), `"id":"Google.Chrome","signer":"Google LLC","processes":["chrome"],"force":true`)
 
-	// A config change (new active hours) re-queues the policy on the next pass,
-	// once the earlier run has answered.
-	var policyExec string
-	require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &policyExec, `SELECT execution_id FROM ledo_patch_runs WHERE host_id = ? AND action = 'apply-policy' ORDER BY id DESC LIMIT 1`, pilot.ID))
-	cfg := e.svc.config().Config
-	ring, _ := cfg.Ring("pilot")
-	e.agentResult(pilot.ID, policyExec, 0, fmt.Sprintf(`%s{"action":"apply-policy","ok":true,"policy_hash":%q}`, ResultPrefix, PolicyHash(DesiredPolicy(cfg, ring))))
-	require.NoError(t, e.svc.Collect(e.ctx))
+	// Upgraded: the skip record is cleared.
+	answerPolicyThenApps(`[{"id":"Google.Chrome","status":"upgraded","version":"159.0.1"}]`)
+	state, err = e.svc.st.hostState(e.ctx, pilot.ID)
+	require.NoError(t, err)
+	assert.NotContains(t, state.skips(), "google.chrome")
+
+	// A config change (new active hours) re-queues the policy on the next pass
+	// without waiting for the daily check.
 	before := count(pilot.ID, ActionApplyPolicy)
 	b, err := os.ReadFile(e.cfg)
 	require.NoError(t, err)
@@ -336,10 +345,10 @@ func TestIntegrationSchedule(t *testing.T) {
 	e.now = e.now.Add(time.Hour)
 	require.NoError(t, e.svc.Schedule(e.ctx))
 	assert.Equal(t, before+1, count(pilot.ID, ActionApplyPolicy))
+	assert.Contains(t, scriptOf(latest(ActionApplyPolicy)), `"n":"ActiveHoursEnd","t":"d","d":"18"`)
 
 	// Deleted from Fleet's queue (e.g. cancelled): the run is closed as cancelled.
-	var lastPolicy string
-	require.NoError(t, e.svc.st.primary.GetContext(e.ctx, &lastPolicy, `SELECT execution_id FROM ledo_patch_runs WHERE host_id = ? AND action = 'apply-policy' ORDER BY id DESC LIMIT 1`, pilot.ID))
+	lastPolicy := latest(ActionApplyPolicy)
 	mysqltest.ExecAdhocSQL(t, e.ds, func(q sqlx.ExtContext) error {
 		_, err := q.ExecContext(e.ctx, `DELETE FROM upcoming_activities WHERE execution_id = ?`, lastPolicy)
 		if err != nil {
@@ -349,7 +358,7 @@ func TestIntegrationSchedule(t *testing.T) {
 		return err
 	})
 	require.NoError(t, e.svc.Collect(e.ctx))
-	st, _ := e.runStatus(lastPolicy)
+	st, _ = e.runStatus(lastPolicy)
 	assert.Equal(t, RunCancelled, st)
 }
 

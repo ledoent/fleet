@@ -86,7 +86,9 @@ export const runSummary = (run: IRun): string => {
         .join("; ");
     }
     case "apply-policy":
-      return `${plural(r.changed ?? 0, "value")} set, ${r.removed ?? 0} removed`;
+      return `${plural(r.changed ?? 0, "value")} set, ${
+        r.removed ?? 0
+      } removed`;
     case "remove-policy": {
       const kept = r.kept?.length ?? 0;
       return kept > 0

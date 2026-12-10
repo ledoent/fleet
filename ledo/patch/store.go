@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/fleetdm/fleet/v4/server/fleet"
@@ -68,13 +69,16 @@ func (h hostRow) online(now time.Time) bool {
 	return now.Sub(*h.SeenTime) <= window
 }
 
+// windowsHosts lists Windows hosts with what the module needs to decide whether
+// an action can run. fleetd is detected by its host_orbit_info row, which orbit
+// fills in on every check-in; the orbit node key is a credential and is not read.
 func (s *store) windowsHosts(ctx context.Context) ([]hostRow, error) {
 	var rows []hostRow
 	err := sqlx.SelectContext(ctx, s.replica, &rows, `
 		SELECT h.id, h.hostname, h.computer_name, h.os_version,
 		       IFNULL(h.distributed_interval, 0) AS distributed_interval,
 		       IFNULL(h.config_tls_refresh, 0) AS config_tls_refresh,
-		       (h.orbit_node_key IS NOT NULL AND h.orbit_node_key <> '') AS has_orbit,
+		       (hoi.host_id IS NOT NULL) AS has_orbit,
 		       hoi.scripts_enabled, hst.seen_time
 		FROM hosts h
 		LEFT JOIN host_orbit_info hoi ON hoi.host_id = h.id
@@ -297,20 +301,45 @@ func (s *store) queuedActions(ctx context.Context) (map[uint][]string, error) {
 	return out, nil
 }
 
+// jsonCol is a JSON column that may be NULL. NULL scans to an empty value and
+// marshals as null; anything else passes through unchanged.
+type jsonCol []byte
+
+func (j *jsonCol) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		*j = nil
+	case []byte:
+		*j = append((*j)[:0], v...)
+	case string:
+		*j = jsonCol(v)
+	default:
+		return fmt.Errorf("json column: unsupported type %T", src)
+	}
+	return nil
+}
+
+func (j jsonCol) MarshalJSON() ([]byte, error) {
+	if len(j) == 0 {
+		return []byte("null"), nil
+	}
+	return []byte(j), nil
+}
+
 type hostState struct {
-	HostID     uint            `db:"host_id"`
-	Report     json.RawMessage `db:"report"`
-	ReportedAt *time.Time      `db:"reported_at"`
-	PolicyHash string          `db:"policy_hash"`
-	QueuedHash string          `db:"queued_hash"`
-	Conflict   bool            `db:"conflict"`
-	AppSkips   json.RawMessage `db:"app_skips"`
+	HostID     uint       `db:"host_id"`
+	Report     jsonCol    `db:"report"`
+	ReportedAt *time.Time `db:"reported_at"`
+	PolicyHash string     `db:"policy_hash"`
+	QueuedHash string     `db:"queued_hash"`
+	Conflict   bool       `db:"conflict"`
+	AppSkips   jsonCol    `db:"app_skips"`
 }
 
 func (h hostState) skips() map[string]time.Time {
 	m := map[string]time.Time{}
 	if len(h.AppSkips) > 0 {
-		_ = json.Unmarshal(h.AppSkips, &m)
+		_ = json.Unmarshal([]byte(h.AppSkips), &m)
 	}
 	return m
 }
@@ -377,21 +406,21 @@ func (s *store) saveAppSkips(ctx context.Context, hostID uint, skips map[string]
 
 // RunView is one run as the history shows it.
 type RunView struct {
-	ID          uint            `json:"id" db:"id"`
-	RequestID   uint            `json:"request_id" db:"request_id"`
-	HostID      uint            `json:"host_id" db:"host_id"`
-	Hostname    string          `json:"hostname" db:"hostname"`
-	Action      string          `json:"action" db:"action"`
-	Status      string          `json:"status" db:"status"`
-	ExitCode    *int64          `json:"exit_code" db:"exit_code"`
-	Result      json.RawMessage `json:"result" db:"result"`
-	Source      string          `json:"source" db:"source"`
-	UserEmail   string          `json:"requested_by" db:"user_email"`
-	Params      json.RawMessage `json:"params" db:"params"`
-	ScriptSHA   string          `json:"script_sha256" db:"script_sha256"`
-	ExecutionID string          `json:"execution_id" db:"execution_id"`
-	CreatedAt   time.Time       `json:"created_at" db:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at" db:"updated_at"`
+	ID          uint      `json:"id" db:"id"`
+	RequestID   uint      `json:"request_id" db:"request_id"`
+	HostID      uint      `json:"host_id" db:"host_id"`
+	Hostname    string    `json:"hostname" db:"hostname"`
+	Action      string    `json:"action" db:"action"`
+	Status      string    `json:"status" db:"status"`
+	ExitCode    *int64    `json:"exit_code" db:"exit_code"`
+	Result      jsonCol   `json:"result" db:"result"`
+	Source      string    `json:"source" db:"source"`
+	UserEmail   string    `json:"requested_by" db:"user_email"`
+	Params      jsonCol   `json:"params" db:"params"`
+	ScriptSHA   string    `json:"script_sha256" db:"script_sha256"`
+	ExecutionID string    `json:"execution_id" db:"execution_id"`
+	CreatedAt   time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
 }
 
 func (s *store) listRuns(ctx context.Context, hostID uint, source string, limit int) ([]RunView, error) {

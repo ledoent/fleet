@@ -107,9 +107,7 @@ const ConfigPanel = ({ view, rings }: IConfigPanelProps): JSX.Element => {
                     <td>
                       {r.mode === "deadline" ? `${r.grace_days} days` : "None"}
                     </td>
-                    <td>
-                      {(r.apps ?? r.mode === "deadline") ? "Daily" : "Off"}
-                    </td>
+                    <td>{r.apps ?? r.mode === "deadline" ? "Daily" : "Off"}</td>
                     <td>{r.hosts}</td>
                   </tr>
                 ))}
