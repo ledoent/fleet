@@ -38,6 +38,7 @@ import (
 	"github.com/fleetdm/fleet/v4/ee/server/service/hostidentity"
 	"github.com/fleetdm/fleet/v4/ee/server/service/hostidentity/httpsig"
 	"github.com/fleetdm/fleet/v4/ee/server/service/scep"
+	ledopatch "github.com/fleetdm/fleet/v4/ledo/patch"
 	"github.com/fleetdm/fleet/v4/pkg/fleethttp"
 	"github.com/fleetdm/fleet/v4/pkg/mdm/profilevalidation"
 	"github.com/fleetdm/fleet/v4/pkg/str"
@@ -706,6 +707,13 @@ func runServeCmd(cmd *cobra.Command, configManager configpkg.Manager, debug, dev
 	}
 	logger.InfoContext(ctx, "instance info", "instanceID", instanceID)
 
+	// Ledo fork (ledo/patch): typed Windows update actions. The wrap refuses
+	// free-form scripts and software installs, so it goes on before cron and
+	// HTTP take svc.
+	ledoPatch := ledopatch.New(ctx, ledopatch.Deps{DS: ds, DB: dbConns, Logger: logger, VulnDBPath: config.Vulnerabilities.DatabasesPath})
+	svc = ledoPatch.Wrap(svc)
+	ledoPatch.StartCron(ctx, instanceID)
+
 	// OSQUERY CONFIG ETAG SHORT CIRCUIT Injecting the store is the ONE
 	// thing that enables it — without this call the service field stays nil
 	// and every config request takes the full-build path. initRedis only
@@ -912,7 +920,7 @@ func runServeCmd(cmd *cobra.Command, configManager configpkg.Manager, debug, dev
 		extra = append(extra, service.WithMCPConn(mcpConn))
 
 		apiHandler, err = service.MakeHandler(svc, config, httpLogger, limiterStore, redisPool, carveStore,
-			service.FeatureRoutes(android_service.GetRoutes(svc, eeAndroidSvc), activityRoutes, notificationsRoutes, acmeRoutes, chartRoutes), extra...)
+			append(service.FeatureRoutes(android_service.GetRoutes(svc, eeAndroidSvc), activityRoutes, notificationsRoutes, acmeRoutes, chartRoutes), ledoPatch.Routes(svc)), extra...)
 		if err != nil {
 			initFatal(err, "initializing the API handler")
 		}

@@ -152,6 +152,10 @@ const LazyPolicyDetailsPage = lazyPage(
 const LazyDashboardPage = lazyPage(
   () => import(/* webpackChunkName: "dashboard" */ "pages/DashboardPage")
 );
+// Ledo fork (ledo/patch): the Updates page.
+const LazyLedoUpdatesPage = lazyPage(
+  () => import(/* webpackChunkName: "ledo-patch" */ "ledo/patch")
+);
 const LazyOrgSettingsPage = lazyPage(
   () => import(/* webpackChunkName: "admin" */ "pages/admin/OrgSettingsPage")
 );
@@ -507,6 +511,7 @@ const routes = (
           <Route path="dashboard" component={LazyDashboardPage} />
           {/* The dashboard no longer filters by platform; keep old links working. */}
           <Redirect from="dashboard/:platform" to="dashboard" />
+          <Route path="updates" component={LazyLedoUpdatesPage} />
           <Route path="settings" component={AuthAnyAdminRoutes}>
             <IndexRedirect to="organization/info" />
             <Route component={LazySettingsWrapper}>

@@ -1,0 +1,143 @@
+// Styles for the Updates page (ledo/patch). Imported by frontend/index.scss
+// through the "ledo/**" glob, after Fleet's variables and mixins.
+
+.ledo-patch-page {
+  @include vertical-page-layout;
+
+  &__header {
+    @include normalize-team-header;
+  }
+
+  &__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $gap-action-elements;
+    margin-bottom: $pad-medium;
+  }
+
+  &__count {
+    font-size: $x-small;
+    color: $ui-fleet-black-75;
+    margin-right: auto;
+  }
+}
+
+.ledo-patch-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: $x-small;
+
+  &__wrap {
+    overflow-x: auto;
+    border: 1px solid $ui-fleet-black-10;
+    border-radius: 6px;
+  }
+
+  th,
+  td {
+    padding: $table-cell-padding;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid $ui-fleet-black-10;
+  }
+
+  th {
+    font-weight: $bold;
+    background-color: $ui-off-white;
+    white-space: nowrap;
+  }
+
+  tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  &__select {
+    width: 40px;
+  }
+
+  &__sub {
+    font-size: $xx-small;
+    color: $ui-fleet-black-75;
+    margin-top: $pad-xxsmall;
+  }
+
+  &__urgent {
+    display: inline-block;
+    margin-top: $pad-xxsmall;
+    font-weight: $bold;
+    color: $core-vibrant-red;
+  }
+
+  &__tip-list {
+    margin: 0;
+    padding-left: $pad-medium;
+  }
+
+  &__result {
+    max-width: 480px;
+
+    pre {
+      max-height: 320px;
+      overflow: auto;
+      font-size: $xx-small;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  }
+}
+
+.ledo-patch-config {
+  display: flex;
+  flex-direction: column;
+  gap: $pad-medium;
+  font-size: $x-small;
+
+  &__facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: $pad-small $pad-large;
+    margin: 0;
+
+    dt {
+      font-weight: $bold;
+    }
+
+    dd {
+      margin: 0;
+    }
+  }
+
+  &__error {
+    color: $core-vibrant-red;
+  }
+
+  &__preview pre {
+    font-size: $xx-small;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+}
+
+.ledo-patch-action-modal {
+  &__hosts {
+    max-height: 200px;
+    overflow-y: auto;
+    margin: 0 0 $pad-medium;
+    padding-left: $pad-large;
+  }
+
+  &__options {
+    display: flex;
+    flex-direction: column;
+    gap: $pad-small;
+    border: none;
+    padding: 0;
+    margin: 0 0 $pad-medium;
+
+    legend {
+      font-weight: $bold;
+      margin-bottom: $pad-small;
+    }
+  }
+}

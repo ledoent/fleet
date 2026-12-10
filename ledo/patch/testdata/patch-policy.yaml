@@ -1,0 +1,52 @@
+# Ledo patch policy: example and test fixture. The real one lives in the
+# infrastructure repository and is mounted at $LEDO_PATCH_CONFIG.
+
+# Global admins can always run patch actions; these people can too.
+operators:
+  - it.operator@example.com
+
+# Working day, in each PC's local time. Windows does not restart for updates
+# inside it until a deadline has passed. At most 18 hours.
+active_hours: {start: 7, end: 19}
+
+browsers:
+  relaunch_period_hours: 72      # Chrome and Edge must restart within 3 days of an update
+  relaunch_window_start: "20:00" # ...and the forced restart happens in the evening
+  relaunch_window_hours: 8
+
+# Keep PCs on this feature release until changed here.
+target_release: {product: "Windows 11", version: "25H2"}
+
+# First matching ring wins. Each ring is a Fleet label.
+rings:
+  - name: server
+    label: "Windows servers"
+    mode: notify                 # download only; install in a maintenance window
+  - name: pilot
+    label: "Patch ring: pilot"
+    mode: deadline
+    defer_quality_days: 0
+    deadline_days: 2
+    grace_days: 1
+  - name: broad
+    label: "Patch ring: broad"
+    mode: deadline
+    defer_quality_days: 3        # a few days behind the pilot ring
+    deadline_days: 3
+    grace_days: 2
+
+# winget allowlist. signer must appear in the installer's certificate subject.
+apps:
+  - id: Google.Chrome
+    name: Google Chrome
+    signer: Google LLC
+    processes: [chrome]
+    force_after_days: 3
+  - id: Adobe.Acrobat.Reader.64-bit
+    name: Adobe Acrobat (64-bit)
+    signer: Adobe Inc.
+    processes: [Acrobat, AcroRd32]
+    force_after_days: 7
+  - id: 7zip.7zip
+    name: 7-Zip
+    signer: none                 # 7-Zip installers are not Authenticode signed

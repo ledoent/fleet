@@ -99,6 +99,15 @@ export default (
       },
       withParams: { type: "query", names: ["fleet_id"] },
     },
+    // Ledo fork (ledo/patch): readable by any global role, as the API is.
+    {
+      name: "Updates",
+      location: {
+        regex: new RegExp(`^${URL_PREFIX}/updates`),
+        pathname: `${URL_PREFIX}/updates`,
+      },
+      exclude: !user.global_role,
+    },
   ];
 
   if (isNoAccess) {
