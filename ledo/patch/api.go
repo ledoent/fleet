@@ -17,7 +17,7 @@ import (
 //	GET  me       what the signed-in user may do
 //	GET  status   Windows hosts: ring, policy state, OS findings, urgent CVEs
 //	GET  apps     allowlisted apps and the hosts that have them
-//	GET  runs     history (?host_id=, ?source=manual|schedule, ?limit=)
+//	GET  runs     history (?host_id=, ?source=manual|schedule, ?since=YYYY-MM-DD, ?limit=)
 //	GET  config   the loaded policy file and what each ring writes
 //	POST actions  run an action on hosts
 const routePrefix = "/api/_version_/fleet/ledo/patch"
@@ -112,6 +112,7 @@ func appsEndpoint(ctx context.Context, _ any, svc *Service) (platform_http.Error
 type runsRequest struct {
 	HostID uint   `query:"host_id,optional"`
 	Source string `query:"source,optional"`
+	Since  string `query:"since,optional"`
 	Limit  int    `query:"limit,optional"`
 }
 
@@ -124,7 +125,7 @@ func (r runsResponse) Error() error { return r.Err }
 
 func runsEndpoint(ctx context.Context, request any, svc *Service) (platform_http.Errorer, error) {
 	req := request.(*runsRequest)
-	runs, err := svc.Runs(ctx, req.HostID, req.Source, req.Limit)
+	runs, err := svc.Runs(ctx, RunsFilter{HostID: req.HostID, Source: req.Source, Since: req.Since, Limit: req.Limit})
 	return runsResponse{Runs: runs, Err: err}, nil
 }
 

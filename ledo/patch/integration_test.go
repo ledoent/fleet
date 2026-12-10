@@ -1,12 +1,16 @@
 package patch
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +42,37 @@ type itEnv struct {
 	now  time.Time
 	cfg  string
 	user map[string]*fleet.User
+	logs *lockedBuffer
+}
+
+// lockedBuffer collects the module's JSON log lines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// auditLines returns the audit lines for one event, oldest first.
+func (e *itEnv) auditLines(event string) []map[string]any {
+	e.logs.mu.Lock()
+	defer e.logs.mu.Unlock()
+	var out []map[string]any
+	for _, line := range bytes.Split(e.logs.buf.Bytes(), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
+		var m map[string]any
+		require.NoError(e.t, json.Unmarshal(line, &m), string(line))
+		if m["audit"] == true && m["event"] == event {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func newITEnv(t *testing.T) *itEnv {
@@ -52,12 +87,13 @@ func newITEnv(t *testing.T) *itEnv {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(cfgPath, b, 0o600))
 
-	m := New(ctx, Deps{DS: ds, DB: conns, ConfigPath: cfgPath, VulnDBPath: writeFeeds(t)})
+	logs := &lockedBuffer{}
+	m := New(ctx, Deps{DS: ds, DB: conns, ConfigPath: cfgPath, VulnDBPath: writeFeeds(t), Logger: slog.New(slog.NewJSONHandler(logs, nil))})
 	require.NoError(t, m.svc.initErr)
 	// Migrations are idempotent and live in their own status table.
 	require.NoError(t, migrations.Up(ctx, conns.Primary.DB))
 
-	e := &itEnv{t: t, ds: ds, m: m, svc: m.svc, ctx: ctx, now: time.Now().UTC().Truncate(time.Second), cfg: cfgPath, user: map[string]*fleet.User{}}
+	e := &itEnv{t: t, ds: ds, m: m, svc: m.svc, ctx: ctx, now: time.Now().UTC().Truncate(time.Second), cfg: cfgPath, user: map[string]*fleet.User{}, logs: logs}
 	e.svc.now = func() time.Time { return e.now }
 	for role, email := range map[string]string{
 		fleet.RoleAdmin:      "admin@example.com",
@@ -138,6 +174,10 @@ func TestIntegrationManualActionsAndResults(t *testing.T) {
 	// Permissions: a plain maintainer may look but not act; the operator acts.
 	_, err := e.svc.QueueAction(e.as(fleet.RoleMaintainer), ActionRequest{Action: ActionWindowsUpdate, HostIDs: []uint{pilot.ID}})
 	require.Error(t, err)
+	denied := e.auditLines("denied")
+	require.Len(t, denied, 1)
+	assert.Equal(t, "maint@example.com", denied[0]["user_email"])
+	assert.Equal(t, string(ActionWindowsUpdate), denied[0]["action"])
 	_, err = e.svc.Status(e.as(fleet.RoleMaintainer))
 	require.NoError(t, err)
 
@@ -187,6 +227,32 @@ func TestIntegrationManualActionsAndResults(t *testing.T) {
 	assert.Equal(t, RunDone, st)
 	assert.Contains(t, res, `"changed": 21`)
 
+	// Both the request and its outcome are in the audit lines, with who
+	// asked, the exact script's hash, and what changed.
+	reqs := e.auditLines("request")
+	require.Len(t, reqs, 1, "skipped-only requests write no audit line")
+	assert.Equal(t, "ledo-patch", reqs[0]["component"])
+	assert.Equal(t, SourceManual, reqs[0]["source"])
+	assert.Equal(t, "admin@example.com", reqs[0]["user_email"])
+	assert.Equal(t, string(ActionApplyPolicy), reqs[0]["action"])
+	assert.EqualValues(t, 3, reqs[0]["skipped"])
+	q := reqs[0]["queued"].([]any)
+	require.Len(t, q, 1)
+	qh := q[0].(map[string]any)
+	assert.EqualValues(t, pilot.ID, qh["host_id"])
+	assert.Equal(t, execID, qh["execution_id"])
+	assert.Len(t, qh["script_sha256"], 64)
+	assert.NotContains(t, e.logs.buf.String(), "HKLM", "script bodies stay out of the log")
+	done := e.auditLines("run")
+	require.Len(t, done, 1)
+	assert.Equal(t, execID, done[0]["execution_id"])
+	assert.Equal(t, RunDone, done[0]["status"])
+	assert.EqualValues(t, 0, done[0]["exit_code"])
+	assert.Equal(t, reqs[0]["request_id"], done[0]["request_id"])
+	result := done[0]["result"].(map[string]any)
+	assert.EqualValues(t, 21, result["changed"])
+	assert.Equal(t, hash, result["policy_hash"])
+
 	status, err := e.svc.Status(e.as(fleet.RoleObserver))
 	require.NoError(t, err)
 	hp := hostStatus(t, status, pilot.ID)
@@ -235,11 +301,24 @@ func TestIntegrationManualActionsAndResults(t *testing.T) {
 	st, res = e.runStatus(resp.Queued[0].ExecutionID)
 	assert.Equal(t, RunFailed, st)
 	assert.Contains(t, res, "timed out")
+	done = e.auditLines("run")
+	last := done[len(done)-1]
+	assert.Equal(t, RunFailed, last["status"])
+	assert.Contains(t, last["result"].(map[string]any)["error"], "timed out")
 
 	// History lists all of it, newest first, with who asked.
-	runs, err := e.svc.Runs(e.as(fleet.RoleMaintainer), 0, SourceManual, 0)
+	runs, err := e.svc.Runs(e.as(fleet.RoleMaintainer), RunsFilter{Source: SourceManual})
 	require.NoError(t, err)
 	require.Len(t, runs, 3)
+	// The export filter: since a date, and refusing a malformed one.
+	all, err := e.svc.Runs(e.as(fleet.RoleMaintainer), RunsFilter{Since: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)})
+	require.NoError(t, err)
+	assert.Len(t, all, 3)
+	none, err := e.svc.Runs(e.as(fleet.RoleMaintainer), RunsFilter{Since: time.Now().UTC().AddDate(0, 0, 2).Format("2006-01-02")})
+	require.NoError(t, err)
+	assert.Empty(t, none)
+	_, err = e.svc.Runs(e.as(fleet.RoleMaintainer), RunsFilter{Since: "last month"})
+	require.Error(t, err)
 	assert.Equal(t, string(ActionWindowsUpdate), runs[0].Action)
 	assert.Equal(t, "admin@example.com", runs[0].UserEmail)
 	assert.Len(t, runs[0].ScriptSHA, 64)
@@ -269,6 +348,17 @@ func TestIntegrationSchedule(t *testing.T) {
 	assert.Equal(t, 1, count(pilot.ID, ActionWinget))
 	assert.Equal(t, 1, count(server.ID, ActionApplyPolicy))
 	assert.Equal(t, 0, count(server.ID, ActionWinget))
+
+	// One audit line per scheduled request, with no user.
+	byAction := map[string]map[string]any{}
+	for _, l := range e.auditLines("request") {
+		byAction[l["action"].(string)] = l
+	}
+	require.Len(t, byAction, 2)
+	assert.Equal(t, SourceSchedule, byAction[string(ActionApplyPolicy)]["source"])
+	assert.Nil(t, byAction[string(ActionApplyPolicy)]["user_email"])
+	assert.Len(t, byAction[string(ActionApplyPolicy)]["queued"], 2)
+	assert.Len(t, byAction[string(ActionWinget)]["queued"], 1)
 
 	// Scheduled runs are internal: no user, out of the activity feed.
 	var execID string

@@ -228,6 +228,7 @@ func (s *store) insertRun(ctx context.Context, requestID, hostID uint, action Ac
 
 type runRow struct {
 	ID          uint   `db:"id"`
+	RequestID   uint   `db:"request_id"`
 	HostID      uint   `db:"host_id"`
 	Action      string `db:"action"`
 	ExecutionID string `db:"execution_id"`
@@ -236,7 +237,7 @@ type runRow struct {
 func (s *store) queuedRuns(ctx context.Context, limit int) ([]runRow, error) {
 	var rows []runRow
 	err := sqlx.SelectContext(ctx, s.primary, &rows, `
-		SELECT id, host_id, action, execution_id FROM ledo_patch_runs
+		SELECT id, request_id, host_id, action, execution_id FROM ledo_patch_runs
 		WHERE status = ? ORDER BY id LIMIT ?`, RunQueued, limit)
 	return rows, err
 }
@@ -423,7 +424,7 @@ type RunView struct {
 	UpdatedAt   time.Time `json:"updated_at" db:"updated_at"`
 }
 
-func (s *store) listRuns(ctx context.Context, hostID uint, source string, limit int) ([]RunView, error) {
+func (s *store) listRuns(ctx context.Context, hostID uint, source string, since *time.Time, limit int) ([]RunView, error) {
 	q := `
 		SELECT r.id, r.request_id, r.host_id, IFNULL(NULLIF(h.computer_name, ''), IFNULL(h.hostname, '')) AS hostname,
 		       r.action, r.status, r.exit_code, r.result, q.source, q.user_email, q.params,
@@ -431,9 +432,9 @@ func (s *store) listRuns(ctx context.Context, hostID uint, source string, limit 
 		FROM ledo_patch_runs r
 		JOIN ledo_patch_requests q ON q.id = r.request_id
 		LEFT JOIN hosts h ON h.id = r.host_id
-		WHERE (? = 0 OR r.host_id = ?) AND (? = '' OR q.source = ?)
+		WHERE (? = 0 OR r.host_id = ?) AND (? = '' OR q.source = ?) AND (? IS NULL OR r.created_at >= ?)
 		ORDER BY r.id DESC LIMIT ?`
 	var rows []RunView
-	err := sqlx.SelectContext(ctx, s.replica, &rows, q, hostID, hostID, source, source, limit)
+	err := sqlx.SelectContext(ctx, s.replica, &rows, q, hostID, hostID, source, source, since, since, limit)
 	return rows, err
 }

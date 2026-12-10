@@ -154,6 +154,12 @@ func (s *Service) QueueAction(ctx context.Context, req ActionRequest) (*ActionRe
 	lc := s.config()
 	user, err := s.az.authorize(ctx, permPatch, operators(lc))
 	if err != nil {
+		// A refused attempt at a privileged action is audited too.
+		attrs := []any{"action", string(req.Action), "hosts", len(req.HostIDs)}
+		if u := userFromContext(ctx); u != nil {
+			attrs = append(attrs, "user_id", u.ID, "user_email", u.Email)
+		}
+		s.audit(ctx, "denied", attrs...)
 		return nil, err
 	}
 	if err := s.unavailable(); err != nil {
@@ -267,9 +273,13 @@ func (s *Service) QueueAction(ctx context.Context, req ActionRequest) (*ActionRe
 	}
 	resp.RequestID = reqID
 
+	queued := make([]auditHost, 0, len(targets))
 	for _, id := range targets {
 		params, hash := s.paramsFor(req, cfg, ringOf[id], wingetApps, hostState{})
-		execID, err := s.queue(ctx, reqID, id, req.Action, params, &user.ID)
+		execID, sha, err := s.queue(ctx, reqID, id, req.Action, params, &user.ID)
+		if execID != "" {
+			queued = append(queued, auditHost{HostID: id, ExecutionID: execID, ScriptSHA256: sha})
+		}
 		if err != nil {
 			s.logger.ErrorContext(ctx, "ledo patch: queue failed", "host_id", id, "action", req.Action, "err", err)
 			resp.Skipped = append(resp.Skipped, SkippedHost{HostID: id, Reason: "could not queue: " + err.Error()})
@@ -282,6 +292,10 @@ func (s *Service) QueueAction(ctx context.Context, req ActionRequest) (*ActionRe
 		}
 		resp.Queued = append(resp.Queued, QueuedHost{HostID: id, ExecutionID: execID})
 	}
+	s.audit(ctx, "request",
+		"request_id", reqID, "source", SourceManual, "user_id", user.ID, "user_email", user.Email,
+		"action", string(req.Action), "reboot", string(req.Reboot), "apps", req.Apps, "force", req.Force,
+		"config_sha256", lc.SHA256, "queued", queued, "skipped", len(resp.Skipped))
 	return resp, nil
 }
 
@@ -319,10 +333,10 @@ func (s *Service) paramsFor(req ActionRequest, cfg *Config, ring Ring, apps []Ap
 // queue renders the action and puts it on Fleet's queue for the host. A
 // person's request appears in the host's activity feed under their name;
 // scheduled runs are queued as internal, so a daily job does not flood it.
-func (s *Service) queue(ctx context.Context, reqID, hostID uint, action Action, params any, userID *uint) (string, error) {
+func (s *Service) queue(ctx context.Context, reqID, hostID uint, action Action, params any, userID *uint) (string, string, error) {
 	script, sha, err := Render(params)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	payload := &fleet.HostScriptRequestPayload{HostID: hostID, ScriptContents: script, UserID: userID}
 	var res *fleet.HostScriptResult
@@ -332,14 +346,14 @@ func (s *Service) queue(ctx context.Context, reqID, hostID uint, action Action, 
 		res, err = s.ds.NewInternalHostScriptExecutionRequest(ctx, payload)
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := s.st.insertRun(ctx, reqID, hostID, action, res.ExecutionID, sha); err != nil {
 		// The script is queued but untracked; say so loudly with the ID.
 		s.logger.ErrorContext(ctx, "ledo patch: queued but not recorded", "host_id", hostID, "execution_id", res.ExecutionID, "err", err)
-		return res.ExecutionID, err
+		return res.ExecutionID, sha, err
 	}
-	return res.ExecutionID, nil
+	return res.ExecutionID, sha, nil
 }
 
 func dedupe(ids []uint) []uint {
@@ -369,9 +383,10 @@ func (s *Service) Collect(ctx context.Context) error {
 		res, err := s.ds.GetHostScriptExecutionResult(ctx, r.ExecutionID)
 		if err != nil {
 			if platform_errors.IsNotFound(err) {
-				_ = s.st.finishRun(ctx, r.ID, RunCancelled, nil, map[string]string{
-					"error": "no longer in Fleet's queue: cancelled, or the host was deleted",
-				})
+				const msg = "no longer in Fleet's queue: cancelled, or the host was deleted"
+				if err := s.st.finishRun(ctx, r.ID, RunCancelled, nil, map[string]string{"error": msg}); err == nil {
+					s.auditRun(ctx, r, RunCancelled, nil, map[string]any{"error": msg})
+				}
 				continue
 			}
 			s.logger.ErrorContext(ctx, "ledo patch: read result", "execution_id", r.ExecutionID, "err", err)
@@ -383,6 +398,7 @@ func (s *Service) Collect(ctx context.Context) error {
 		report, perr := ParseResult(res.Output)
 		status := classify(*res.ExitCode, report)
 		var result any = report
+		summary := reportSummary(report)
 		if report == nil {
 			msg := "no result from the script"
 			switch {
@@ -394,11 +410,13 @@ func (s *Service) Collect(ctx context.Context) error {
 				msg = "unreadable result: " + perr.Error()
 			}
 			result = map[string]string{"error": msg, "output_tail": tail(res.Output, 2000)}
+			summary = map[string]any{"error": msg}
 		}
 		if err := s.st.finishRun(ctx, r.ID, status, res.ExitCode, result); err != nil {
 			s.logger.ErrorContext(ctx, "ledo patch: save result", "run_id", r.ID, "err", err)
 			continue
 		}
+		s.auditRun(ctx, r, status, res.ExitCode, summary)
 		if report != nil {
 			if err := s.applyReport(ctx, r, status, report); err != nil {
 				s.logger.ErrorContext(ctx, "ledo patch: save host state", "host_id", r.HostID, "err", err)
@@ -543,6 +561,7 @@ func (s *Service) schedulePass(ctx context.Context) error {
 	}
 
 	reqIDs := map[Action]uint{}
+	queued := map[Action][]auditHost{}
 	for _, j := range jobs {
 		reqID, ok := reqIDs[j.req.Action]
 		if !ok {
@@ -553,7 +572,11 @@ func (s *Service) schedulePass(ctx context.Context) error {
 			reqID, reqIDs[j.req.Action] = id, id
 		}
 		params, hash := s.paramsFor(j.req, cfg, j.ring, cfg.Apps, states[j.host])
-		if _, err := s.queue(ctx, reqID, j.host, j.req.Action, params, nil); err != nil {
+		execID, sha, err := s.queue(ctx, reqID, j.host, j.req.Action, params, nil)
+		if execID != "" {
+			queued[j.req.Action] = append(queued[j.req.Action], auditHost{HostID: j.host, ExecutionID: execID, ScriptSHA256: sha})
+		}
+		if err != nil {
 			s.logger.ErrorContext(ctx, "ledo patch: scheduled queue failed", "host_id", j.host, "action", j.req.Action, "err", err)
 			continue
 		}
@@ -562,6 +585,11 @@ func (s *Service) schedulePass(ctx context.Context) error {
 				s.logger.ErrorContext(ctx, "ledo patch: record queued hash", "host_id", j.host, "err", err)
 			}
 		}
+	}
+	for action, reqID := range reqIDs {
+		s.audit(ctx, "request",
+			"request_id", reqID, "source", SourceSchedule, "action", string(action),
+			"config_sha256", lc.SHA256, "queued", queued[action])
 	}
 	s.logger.InfoContext(ctx, "ledo patch: scheduled actions queued", "count", len(jobs))
 	return nil
@@ -869,7 +897,23 @@ func (s *Service) Apps(ctx context.Context) ([]AppStatus, error) {
 	return out, nil
 }
 
-func (s *Service) Runs(ctx context.Context, hostID uint, source string, limit int) ([]RunView, error) {
+// RunsFilter narrows the history. Since (YYYY-MM-DD, UTC, or RFC 3339) is
+// for exports: with it, up to maxExportRuns runs are returned, enough for a
+// month of daily runs on every host.
+type RunsFilter struct {
+	HostID uint
+	Source string
+	Since  string
+	Limit  int
+}
+
+const (
+	defaultRuns   = 100
+	maxRuns       = 500
+	maxExportRuns = 20000
+)
+
+func (s *Service) Runs(ctx context.Context, f RunsFilter) ([]RunView, error) {
 	lc := s.config()
 	if _, err := s.az.authorize(ctx, permRead, operators(lc)); err != nil {
 		return nil, err
@@ -877,13 +921,28 @@ func (s *Service) Runs(ctx context.Context, hostID uint, source string, limit in
 	if err := s.unavailable(); err != nil {
 		return nil, err
 	}
-	if source != "" && source != SourceManual && source != SourceSchedule {
+	if f.Source != "" && f.Source != SourceManual && f.Source != SourceSchedule {
 		return nil, fleet.NewInvalidArgumentError("source", `must be "manual" or "schedule"`)
 	}
-	if limit <= 0 || limit > 500 {
-		limit = 100
+	var since *time.Time
+	limit, max := f.Limit, maxRuns
+	if f.Since != "" {
+		t, err := time.Parse("2006-01-02", f.Since)
+		if err != nil {
+			if t, err = time.Parse(time.RFC3339, f.Since); err != nil {
+				return nil, fleet.NewInvalidArgumentError("since", "use YYYY-MM-DD or an RFC 3339 time")
+			}
+		}
+		t = t.UTC()
+		since, max = &t, maxExportRuns
+		if limit <= 0 {
+			limit = maxExportRuns
+		}
 	}
-	runs, err := s.st.listRuns(ctx, hostID, source, limit)
+	if limit <= 0 || limit > max {
+		limit = defaultRuns
+	}
+	runs, err := s.st.listRuns(ctx, f.HostID, f.Source, since, limit)
 	if runs == nil {
 		runs = []RunView{}
 	}

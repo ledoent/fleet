@@ -1,3 +1,4 @@
+import { format, subDays } from "date-fns";
 import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "react-query";
 import { Tab, TabList, TabPanel, Tabs } from "react-tabs";
@@ -10,6 +11,8 @@ import PageDescription from "components/PageDescription";
 import Spinner from "components/Spinner";
 import TabNav from "components/TabNav";
 import TabText from "components/TabText";
+import { notify } from "components/ToastNotification";
+import { getErrorReason } from "interfaces/errors";
 import Fleet403 from "pages/errors/Fleet403";
 import {
   DEFAULT_USE_QUERY_OPTIONS,
@@ -22,6 +25,7 @@ import AppsPanel from "./components/AppsPanel";
 import ConfigPanel from "./components/ConfigPanel";
 import HistoryTable from "./components/HistoryTable";
 import HostsTable from "./components/HostsTable";
+import { downloadCSV, hostsCSVRows, runsCSVRows } from "./csv";
 import { ACTION_LABELS } from "./helpers";
 
 const baseClass = "ledo-patch-page";
@@ -29,6 +33,10 @@ const KEY = "ledo-patch";
 
 type TabName = "Hosts" | "Apps" | "History" | "Policy";
 const TABS: TabName[] = ["Hosts", "Apps", "History", "Policy"];
+
+/** The History export covers a month and a day, so a monthly review that
+ * runs a little late still sees the whole month. */
+const EXPORT_DAYS = 31;
 
 const BUTTON_ACTIONS: PatchAction[] = [
   "windows-update-now",
@@ -42,6 +50,7 @@ const UpdatesPage = (): JSX.Element => {
   const [tab, setTab] = useState(0);
   const [selected, setSelected] = useState<number[]>([]);
   const [pending, setPending] = useState<PatchAction | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
     document.title = `Updates | ${DOCUMENT_TITLE_SUFFIX}`;
@@ -124,19 +133,63 @@ const UpdatesPage = (): JSX.Element => {
     </>
   );
 
+  const exportRuns = async () => {
+    setIsExporting(true);
+    try {
+      const since = format(subDays(new Date(), EXPORT_DAYS), "yyyy-MM-dd");
+      const res = await patchAPI.runs({ since });
+      downloadCSV(
+        runsCSVRows(res.runs ?? []),
+        `Updates - history since ${since}`
+      );
+    } catch (e) {
+      notify.error(getErrorReason(e) || "Couldn't export the history.", {
+        response: e,
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const exportButton = (
+    label: string,
+    onClick: () => void,
+    disabled: boolean,
+    isLoading = false
+  ) => (
+    <Button
+      variant="secondary"
+      size="small"
+      icon="download"
+      iconPosition="right"
+      onClick={onClick}
+      disabled={disabled || isLoading}
+      isLoading={isLoading}
+    >
+      {label}
+    </Button>
+  );
+
   const renderHosts = () => {
     if (status.isLoading) return <Spinner />;
     if (status.isError) return <DataError />;
     return (
       <>
-        {canPatch && (
-          <div className={`${baseClass}__actions`}>
-            <span className={`${baseClass}__count`}>
-              {selected.length === 0
+        <div className={`${baseClass}__actions`}>
+          <span className={`${baseClass}__count`}>
+            {!canPatch && `${hosts.length} Windows hosts`}
+            {canPatch &&
+              (selected.length === 0
                 ? "Select hosts to act on"
-                : `${selected.length} selected`}
-            </span>
-            {BUTTON_ACTIONS.map((a) => (
+                : `${selected.length} selected`)}
+          </span>
+          {exportButton(
+            "Export CSV",
+            () => downloadCSV(hostsCSVRows(hosts), "Updates - hosts"),
+            hosts.length === 0
+          )}
+          {canPatch &&
+            BUTTON_ACTIONS.map((a) => (
               <Button
                 key={a}
                 variant={a === "remove-policy" ? "secondary" : "default"}
@@ -149,8 +202,7 @@ const UpdatesPage = (): JSX.Element => {
                 {ACTION_LABELS[a]}
               </Button>
             ))}
-          </div>
-        )}
+        </div>
         {hosts.length === 0 ? (
           <p>No Windows hosts are enrolled.</p>
         ) : (
@@ -179,7 +231,20 @@ const UpdatesPage = (): JSX.Element => {
         return (runs.data?.runs ?? []).length === 0 ? (
           <p>Nothing has run yet.</p>
         ) : (
-          <HistoryTable runs={runs.data?.runs ?? []} />
+          <>
+            <div className={`${baseClass}__actions`}>
+              <span className={`${baseClass}__count`}>
+                Latest {runs.data?.runs?.length ?? 0} runs
+              </span>
+              {exportButton(
+                `Export last ${EXPORT_DAYS} days`,
+                exportRuns,
+                false,
+                isExporting
+              )}
+            </div>
+            <HistoryTable runs={runs.data?.runs ?? []} />
+          </>
         );
       case "Policy":
         if (config.isLoading) return <Spinner />;

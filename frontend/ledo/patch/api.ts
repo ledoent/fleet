@@ -229,6 +229,8 @@ export interface IActionResponse {
 export interface IRunsParams {
   host_id?: number;
   source?: "manual" | "schedule";
+  /** YYYY-MM-DD (UTC): runs created since then, up to 20,000. For exports. */
+  since?: string;
   limit?: number;
 }
 

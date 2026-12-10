@@ -1,12 +1,33 @@
 import { screen, waitFor } from "@testing-library/react";
+import FileSaver from "file-saver";
 import { http, HttpResponse } from "msw";
 import React from "react";
 
 import mockServer from "test/mock-server";
 import { baseUrl, createCustomRenderer } from "test/test-utils";
 
-import { IHostStatus, IPatchMe, IPatchStatus } from "./api";
+import { IHostStatus, IPatchMe, IPatchStatus, IRun } from "./api";
 import UpdatesPage from "./UpdatesPage";
+
+jest.mock("file-saver");
+
+const run: IRun = {
+  id: 9,
+  request_id: 4,
+  host_id: 1,
+  hostname: "=PC-1",
+  action: "windows-update-now",
+  status: "done",
+  exit_code: 0,
+  result: { action: "windows-update-now", ok: true, found: 2, installed: 2 },
+  source: "manual",
+  requested_by: "admin@example.com",
+  params: null,
+  script_sha256: "a".repeat(64),
+  execution_id: "e9",
+  created_at: "2026-12-10T10:00:00Z",
+  updated_at: "2026-12-10T10:20:00Z",
+};
 
 const host = (over: Partial<IHostStatus>): IHostStatus => ({
   id: 1,
@@ -62,10 +83,18 @@ const status: IPatchStatus = {
   generated_at: "2026-12-10T10:00:00Z",
 };
 
-const serve = (me: IPatchMe, onAction?: (body: unknown) => void) =>
+const serve = (
+  me: IPatchMe,
+  onAction?: (body: unknown) => void,
+  onRuns?: (url: URL) => void
+) =>
   mockServer.use(
     http.get(baseUrl("/ledo/patch/me"), () => HttpResponse.json(me)),
     http.get(baseUrl("/ledo/patch/status"), () => HttpResponse.json(status)),
+    http.get(baseUrl("/ledo/patch/runs"), ({ request }) => {
+      onRuns?.(new URL(request.url));
+      return HttpResponse.json({ runs: [run] });
+    }),
     http.post(baseUrl("/ledo/patch/actions"), async ({ request }) => {
       onAction?.(await request.json());
       return HttpResponse.json({
@@ -130,5 +159,36 @@ describe("UpdatesPage", () => {
       host_ids: [1],
       reboot: "later",
     });
+  });
+
+  it("exports the hosts list for a user who cannot patch", async () => {
+    serve({ can_read: true, can_patch: false, configured: true });
+    const { user } = render(<UpdatesPage />);
+    expect(await screen.findByText("2 Windows hosts")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Export CSV" }));
+    expect(FileSaver.saveAs).toHaveBeenCalledTimes(1);
+    const file = ((FileSaver.saveAs as unknown) as jest.Mock).mock
+      .calls[0][0] as File;
+    expect(file.name).toMatch(/^Updates - hosts/);
+  });
+
+  it("exports a month of history, asking the server for runs since then", async () => {
+    const urls: URL[] = [];
+    serve(
+      { can_read: true, can_patch: true, configured: true },
+      undefined,
+      (u) => urls.push(u)
+    );
+    const { user } = render(<UpdatesPage />);
+    await user.click(await screen.findByRole("tab", { name: "History" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Export last 31 days" })
+    );
+    await waitFor(() => expect(FileSaver.saveAs).toHaveBeenCalled());
+    const exportCall = urls.find((u) => u.searchParams.has("since"));
+    expect(exportCall?.searchParams.get("since")).toMatch(
+      /^\d{4}-\d{2}-\d{2}$/
+    );
+    expect(exportCall?.searchParams.has("limit")).toBe(false);
   });
 });
