@@ -1,0 +1,215 @@
+# Builds the Fleet image with the ledo/patch module (see ledo/README.md).
+#
+# Dispatch only. It tests, checks the fork's footprint, builds, scans, pushes
+# to the private registry and records build provenance. It never pushes to a
+# production registry: promotion copies a verified digest by hand.
+#
+# Secrets: ZOT_REGISTRY, ZOT_REGISTRY_USER, ZOT_REGISTRY_PASSWORD.
+# Actions are pinned to the same SHAs upstream's own workflows use.
+name: Build patch image
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream release this branch is built on, e.g. fleet-v5.0.0"
+        required: true
+      image:
+        description: "Repository in the registry"
+        required: true
+        default: "ledo/fleet-patch"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-patch-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REF: ${{ inputs.upstream_ref }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Validate inputs
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          [[ "$UPSTREAM_REF" =~ ^fleet-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "upstream_ref must be a release tag like fleet-v5.0.0"; exit 1; }
+          [[ "$IMAGE" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]] || { echo "bad image name"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The fork does not mirror upstream tags.
+      - name: Fetch the upstream release tag
+        run: git fetch --no-tags https://github.com/fleetdm/fleet.git "refs/tags/${UPSTREAM_REF}:refs/tags/${UPSTREAM_REF}"
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Footprint
+        run: ledo/ci/footprint.sh "$UPSTREAM_REF"
+
+      - name: Start MySQL
+        run: |
+          FLEET_MYSQL_IMAGE=mysql:8.0.44 docker compose up -d mysql_test
+          for _ in $(seq 1 60); do
+            if docker compose exec -T mysql_test sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT 1" >/dev/null 2>&1'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs mysql_test
+          exit 1
+
+      - name: Go vet and tests (unit + integration)
+        env:
+          MYSQL_TEST: "1"
+        run: |
+          go vet ./ledo/... ./cmd/fleet
+          go test -race -count=1 ./ledo/...
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: package.json
+
+      - name: Frontend lint and tests
+        run: |
+          yarn install --frozen-lockfile --network-timeout 600000
+          yarn generate:osquery-sql-parser
+          yarn eslint --ext .ts,.tsx frontend/ledo frontend/router/index.tsx frontend/components/top_nav/SiteTopNav/navItems.ts
+          yarn prettier --check "frontend/ledo/**/*.{ts,tsx}" frontend/router/index.tsx frontend/components/top_nav/SiteTopNav/navItems.ts
+          yarn jest --config ./frontend/test/jest.config.js --ci frontend/ledo
+
+  image:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: v
+        run: |
+          version="${UPSTREAM_REF#fleet-v}-ledo.patch"
+          {
+            echo "version=${version}"
+            echo "tag=${version}-${GITHUB_SHA::8}"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      # Type errors fail the webpack production build (fork-ts-checker).
+      - name: Build
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          BUILD_DATE: ${{ steps.v.outputs.date }}
+        run: |
+          docker buildx build --load -f ledo/build/Dockerfile \
+            --build-arg FLEET_VERSION="$VERSION" \
+            --build-arg FLEET_REVISION="$GITHUB_SHA" \
+            --build-arg FLEET_BUILD_DATE="$BUILD_DATE" \
+            -t fleet-patch:ci .
+          docker run --rm fleet-patch:ci fleet version
+
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db,mirror.gcr.io/aquasec/trivy-db,ghcr.io/aquasecurity/trivy-db
+        with:
+          scan-type: image
+          image-ref: fleet-patch:ci
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Vulnerability report
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db,mirror.gcr.io/aquasec/trivy-db,ghcr.io/aquasecurity/trivy-db
+          TRIVY_SKIP_DB_UPDATE: "true"
+        with:
+          scan-type: image
+          image-ref: fleet-patch:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          output: trivy.txt
+
+      # Fail on fixable criticals only; highs are reported for the reviewer.
+      - name: Gate on fixable criticals
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+        with:
+          scan-type: image
+          image-ref: fleet-patch:ci
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fleet-patch-${{ steps.v.outputs.tag }}-reports
+          path: |
+            sbom.cdx.json
+            trivy.txt
+
+      - name: Push
+        id: push
+        env:
+          ZOT_REGISTRY: ${{ secrets.ZOT_REGISTRY }}
+          ZOT_USER: ${{ secrets.ZOT_REGISTRY_USER }}
+          ZOT_PASSWORD: ${{ secrets.ZOT_REGISTRY_PASSWORD }}
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          echo "$ZOT_PASSWORD" | docker login "$ZOT_REGISTRY" -u "$ZOT_USER" --password-stdin
+          ref="${ZOT_REGISTRY}/${IMAGE}:${TAG}"
+          docker tag fleet-patch:ci "$ref"
+          docker push "$ref"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref" | cut -d@ -f2)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "no digest"; exit 1; }
+          {
+            echo "name=${ZOT_REGISTRY}/${IMAGE}"
+            echo "digest=${digest}"
+          } >> "$GITHUB_OUTPUT"
+          docker logout "$ZOT_REGISTRY"
+
+      - name: Provenance
+        uses: actions/attest-build-provenance@619dbb2e03e0189af0c55118e7d3c5e129e99726 # v2.0.0
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: false
+
+      - name: Summary
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          {
+            echo "## ${IMAGE}:${TAG}"
+            echo "Digest: \`${DIGEST}\`"
+            echo
+            echo "Verify before promoting:"
+            echo '```'
+            echo "gh attestation verify oci://<registry>/${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+            echo "### HIGH/CRITICAL (fixable)"
+            echo '```'
+            cat trivy.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
