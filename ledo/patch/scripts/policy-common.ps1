@@ -29,8 +29,8 @@ function Get-Managed {
   , $list
 }
 
-function Remove-EmptyKeys([string[]]$List) {
-  foreach ($k in ($List | Select-Object -Unique | Sort-Object -Descending { $_.Length })) {
+function Remove-EmptyKeys([string[]]$Paths) {
+  foreach ($k in ($Paths | Select-Object -Unique | Sort-Object -Descending { $_.Length })) {
     $path = 'HKLM:\' + $k
     if ((Test-Path $path) -and -not (Get-Item $path).GetValueNames() -and -not (Get-ChildItem $path)) {
       Remove-Item -Path $path -Force

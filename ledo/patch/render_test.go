@@ -2,6 +2,7 @@ package patch
 
 import (
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -90,6 +91,40 @@ func FuzzASCIIJSON(f *testing.F) {
 		}
 		require.True(t, strings.HasPrefix(out, "{"))
 	})
+}
+
+// PowerShell variable names are case-insensitive, and the rendered script is one
+// scope: the prelude, the helpers and the action body share it. A loop's $r is
+// the prelude's $R, and a body's $keys is the helpers' $Keys. Both happened:
+// winget-upgrade overwrote its own result, and remove-policy emptied the key
+// allowlist, so it removed nothing and then deleted the record of what it had
+// written. So every variable has one spelling per rendered script, and no action
+// body assigns a name the prelude or the helpers own.
+func TestRenderedScriptsHaveNoVariableCollisions(t *testing.T) {
+	varRe := regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
+	for _, p := range allParams(t) {
+		s, _, err := Render(p)
+		require.NoError(t, err)
+		spellings := map[string]string{}
+		for _, m := range varRe.FindAllStringSubmatch(s, -1) {
+			low := strings.ToLower(m[1])
+			if prev, ok := spellings[low]; ok {
+				assert.Equal(t, prev, m[1], "%T: $%s and $%s are the same PowerShell variable", p, prev, m[1])
+				continue
+			}
+			spellings[low] = m[1]
+		}
+	}
+
+	shared := []string{"p", "r", "keys", "statekey"} // common.ps1 and policy-common.ps1
+	for _, action := range []Action{ActionApplyPolicy, ActionRemovePolicy, ActionWindowsUpdate, ActionWinget} {
+		body, err := scriptFS.ReadFile("scripts/" + string(action) + ".ps1")
+		require.NoError(t, err)
+		for _, name := range shared {
+			assign := regexp.MustCompile(`(?im)(^|[;{(]\s*)\$` + name + `\s*=[^=]|foreach\s*\(\s*\$` + name + `\s+in\b`)
+			assert.False(t, assign.Match(body), "%s.ps1 assigns $%s, which the shared prelude or helpers own", action, name)
+		}
+	}
 }
 
 // With pwsh available (CI's Ubuntu runners ship it), check that every
