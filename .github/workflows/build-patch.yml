@@ -134,11 +134,12 @@ jobs:
           format: cyclonedx
           output: sbom.cdx.json
 
+      # The first scan that needs the vulnerability DB downloads it (the SBOM step
+      # does not); the gate below reuses it from the same cache directory.
       - name: Vulnerability report
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         env:
           TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db,mirror.gcr.io/aquasec/trivy-db,ghcr.io/aquasecurity/trivy-db
-          TRIVY_SKIP_DB_UPDATE: "true"
         with:
           scan-type: image
           image-ref: fleet-patch:ci
